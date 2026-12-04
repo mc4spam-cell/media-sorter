@@ -21,7 +21,9 @@ const TYPE_SETS = {
 // ---------- State ----------
 const state = {
   folder: null,
-  kind: 'photos', // 'photos' | 'videos'
+  // Independent toggles: a file is listed if its kind is on. The tabs can be
+  // clicked individually; the UI keeps at least one of the two on.
+  show: { photos: true, videos: true },
   items: [], // { name, path, mtimeMs, rel }
   cursor: 0, // index of the current file: keyboard focus, viewer, Enter, G/S
   sel: new Set(), // selected file PATHS (indices shift on trash/reload)
@@ -54,6 +56,7 @@ function savePrefs() {
         followSymlinks: state.followSymlinks,
         sortBy: state.sortBy,
         sortDir: state.sortDir,
+        show: { ...state.show },
         types: { photos: [...state.types.photos], videos: [...state.types.videos] },
       })
     );
@@ -73,6 +76,14 @@ function loadPrefs() {
   if (typeof p.followSymlinks === 'boolean') state.followSymlinks = p.followSymlinks;
   if (p.sortBy === 'name' || p.sortBy === 'mtime') state.sortBy = p.sortBy;
   if (p.sortDir === 'asc' || p.sortDir === 'desc') state.sortDir = p.sortDir;
+  if (p.show && typeof p.show === 'object') {
+    if (typeof p.show.photos === 'boolean') state.show.photos = p.show.photos;
+    if (typeof p.show.videos === 'boolean') state.show.videos = p.show.videos;
+    // Degenerate saved state (both off) would list nothing: reset to the default.
+    if (!state.show.photos && !state.show.videos) {
+      state.show.photos = state.show.videos = true;
+    }
+  }
   if (p.types) {
     for (const k of ['photos', 'videos']) {
       if (Array.isArray(p.types[k])) {
@@ -86,7 +97,20 @@ function loadPrefs() {
 }
 
 function activeExts() {
-  return [...state.types[state.kind]];
+  const out = [];
+  if (state.show.photos) out.push(...state.types.photos);
+  if (state.show.videos) out.push(...state.types.videos);
+  return out;
+}
+
+// Per-item helpers used wherever behavior differs by kind (grid cell shape,
+// viewer vs system player, rotate, GIMP / Shotcut shortcuts). The grid can now
+// mix the two kinds, so these look at the file itself, not a global mode.
+function isPhoto(item) {
+  return kindForExt(extOfName(item.name)) === 'photos';
+}
+function isVideo(item) {
+  return kindForExt(extOfName(item.name)) === 'videos';
 }
 
 // Deferred per-cell video work (extraction + stop-motion), gated by an
@@ -206,9 +230,17 @@ async function loadList({ reset = false } = {}) {
 }
 
 function updateCount() {
+  const total = state.items.length;
   const n = state.sel.size;
-  $('count').textContent =
-    `${state.items.length} ${state.kind}` + (n > 1 ? ` · ${n} selected` : '');
+  let desc;
+  if (state.show.photos && state.show.videos) {
+    let p = 0, v = 0;
+    for (const it of state.items) (isPhoto(it) ? p++ : v++);
+    desc = `${total} files (${p} photos · ${v} videos)`;
+  } else {
+    desc = `${total} ${state.show.photos ? 'photos' : 'videos'}`;
+  }
+  $('count').textContent = desc + (n > 1 ? ` · ${n} selected` : '');
 }
 
 // ---------- Grid rendering ----------
@@ -247,7 +279,8 @@ function renderGrid() {
     const img = document.createElement('img');
     img.alt = item.name;
 
-    if (state.kind === 'photos') {
+    const photo = isPhoto(item);
+    if (photo) {
       // Native lazy-loading: thousands of off-screen photos aren't decoded
       // until they approach the viewport.
       img.loading = 'lazy';
@@ -294,7 +327,7 @@ function renderGrid() {
       openCurrent();
     });
     gridEl.appendChild(cell);
-    if (state.kind === 'videos') gridObserver.observe(cell);
+    if (!photo) gridObserver.observe(cell);
   });
   paintSelection();
   scrollCursorIntoView();
@@ -467,7 +500,8 @@ function scrollCursorIntoView() {
 
 // ---------- Fullscreen viewer (photos only) ----------
 function openViewer() {
-  if (state.kind !== 'photos' || !state.items.length) return;
+  const it = cursorItem();
+  if (!it || !isPhoto(it)) return;
   state.fullscreen = true;
   viewerEl.classList.remove('hidden');
   updateViewer();
@@ -481,7 +515,9 @@ function closeViewer() {
 // Open the current file: fullscreen viewer for photos, OS player for videos
 // (double-click / Enter).
 function openCurrent() {
-  if (state.kind === 'photos') openViewer();
+  const it = cursorItem();
+  if (!it) return;
+  if (isPhoto(it)) openViewer();
   else playCurrent();
 }
 
@@ -821,8 +857,7 @@ function bumpRevs(paths) {
 // Rotations run one after another, so holding an arrow key queues them.
 let rotateChain = Promise.resolve();
 function rotateTargets(dir) {
-  if (state.kind !== 'photos') return;
-  const items = actionTargets();
+  const items = actionTargets().filter(isPhoto);
   if (!items.length) return;
   rotateChain = rotateChain.then(() => doRotate(items, dir));
 }
@@ -852,17 +887,37 @@ async function doRotate(items, dir) {
   toast(msg);
 }
 
-// ---------- Batch rename (prefix) ----------
-// R with several files selected: prepend a prefix to every name, as one undo
-// entry. The preview is indicative; main resolves collisions with " (n)".
+// ---------- Batch rename ----------
+// R with several files selected: apply prefix / suffix / find-replace to every
+// name in one undo entry. The preview is indicative; main resolves collisions
+// with " (n)". The rename formula is the same as main's (lib/fileops.js).
 const PREVIEW_MAX = 10;
-let prefixTargets = [];
+let batchTargets = [];
+const suffixInput = $('suffixInput');
+const findInput = $('findInput');
+const replaceInput = $('replaceInput');
+
+function sanitizeNamePart(s) {
+  return String(s == null ? '' : s).replace(/[/\\]/g, '_');
+}
+function applyBatchRename(name, ops) {
+  ops = ops || {};
+  const dot = name.lastIndexOf('.');
+  const hasExt = dot > 0;
+  const base = hasExt ? name.slice(0, dot) : name;
+  const ext = hasExt ? name.slice(dot) : '';
+  const processed = ops.find ? base.split(ops.find).join(ops.replace || '') : base;
+  return sanitizeNamePart(ops.prefix) + processed + sanitizeNamePart(ops.suffix) + ext;
+}
 
 function openPrefix(items) {
-  prefixTargets = items;
-  $('prefixTitle').textContent = `Add a prefix to ${items.length} files`;
+  batchTargets = items;
+  $('prefixTitle').textContent = `Batch rename ${items.length} files`;
   prefixInput.value = '';
-  updatePrefixPreview();
+  suffixInput.value = '';
+  findInput.value = '';
+  replaceInput.value = '';
+  updateBatchPreview();
   prefixModal.classList.remove('hidden');
   prefixInput.focus();
 }
@@ -871,46 +926,58 @@ function closePrefix() {
   prefixModal.classList.add('hidden');
 }
 
-function updatePrefixPreview() {
-  const prefix = prefixInput.value.replace(/[/\\]/g, '_'); // as main sanitizes it
+function currentOps() {
+  return {
+    prefix: prefixInput.value,
+    suffix: suffixInput.value,
+    find: findInput.value,
+    replace: replaceInput.value,
+  };
+}
+
+function hasAnyOp(ops) {
+  return !!(ops.prefix.length || ops.suffix.length || ops.find.length);
+}
+
+function updateBatchPreview() {
+  const ops = currentOps();
   const list = $('prefixPreview');
   list.innerHTML = '';
-  for (const it of prefixTargets.slice(0, PREVIEW_MAX)) {
+  for (const it of batchTargets.slice(0, PREVIEW_MAX)) {
     const li = document.createElement('li');
     const after = document.createElement('span');
     after.className = 'after';
-    after.textContent = prefix + it.name;
+    after.textContent = applyBatchRename(it.name, ops);
     li.append(`${it.name} → `, after);
     list.appendChild(li);
   }
-  if (prefixTargets.length > PREVIEW_MAX) {
+  if (batchTargets.length > PREVIEW_MAX) {
     const li = document.createElement('li');
-    li.textContent = `… and ${prefixTargets.length - PREVIEW_MAX} more`;
+    li.textContent = `… and ${batchTargets.length - PREVIEW_MAX} more`;
     list.appendChild(li);
   }
-  $('prefixOk').disabled = !prefixInput.value.trim();
+  $('prefixOk').disabled = !hasAnyOp(ops);
 }
 
 async function confirmPrefix() {
-  const prefix = prefixInput.value;
-  const items = prefixTargets;
-  if (!prefix.trim() || !items.length) return;
+  const ops = currentOps();
+  const items = batchTargets;
+  if (!hasAnyOp(ops) || !items.length) return;
   closePrefix();
-  prefixTargets = [];
+  batchTargets = [];
   let res;
   try {
-    res = await api.renameBatch(items.map((it) => it.path), prefix);
+    res = await api.renameBatch(items.map((it) => it.path), ops);
   } catch (e) {
     toast('Rename failed: ' + errMsg(e));
     return;
   }
-  // Update the listed items in place; the selection follows the new paths.
   const byPath = new Map(items.map((it) => [it.path, it]));
   let suffixed = 0;
   for (const { from, to } of res.renamed) {
     const item = byPath.get(from);
     const name = to.split(/[/\\]/).pop();
-    if (name !== prefix.replace(/[/\\]/g, '_') + item.name) suffixed++;
+    if (name !== applyBatchRename(item.name, ops)) suffixed++;
     if (state.sel.delete(from)) state.sel.add(to);
     item.path = to;
     item.name = name;
@@ -918,18 +985,20 @@ async function confirmPrefix() {
   }
   renderGrid();
   const n = res.renamed.length;
-  let msg = n ? `Prefixed ${n} file${n > 1 ? 's' : ''} · Z to undo` : 'Nothing renamed';
+  let msg = n ? `Renamed ${n} file${n > 1 ? 's' : ''} · Z to undo` : 'Nothing renamed';
   if (suffixed) msg += ` · ${suffixed} got a " (n)" suffix`;
   if (res.errors.length) msg += ` · ${res.errors.length} failed (${res.errors[0].message})`;
   toast(msg);
 }
 
-prefixInput.addEventListener('input', updatePrefixPreview);
-prefixInput.addEventListener('keydown', (e) => {
-  e.stopPropagation();
-  if (e.key === 'Enter') confirmPrefix();
-  else if (e.key === 'Escape') closePrefix();
-});
+for (const inp of [prefixInput, suffixInput, findInput, replaceInput]) {
+  inp.addEventListener('input', updateBatchPreview);
+  inp.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') confirmPrefix();
+    else if (e.key === 'Escape') closePrefix();
+  });
+}
 $('prefixCancel').addEventListener('click', closePrefix);
 $('prefixOk').addEventListener('click', confirmPrefix);
 
@@ -1005,13 +1074,21 @@ api.onTransferEnd(() => {
 $('transferCancel').addEventListener('click', () => api.cancelTransfer());
 
 // ---------- Tabs ----------
-function setKind(kind) {
-  if (state.kind === kind) return;
-  state.kind = kind;
+// Each tab toggles its kind on/off independently. The grid mixes both kinds
+// when both are on; the UI refuses to turn the last active one off (that would
+// empty the listing).
+function updateTabs() {
+  $('tabPhotos').classList.toggle('active', state.show.photos);
+  $('tabVideos').classList.toggle('active', state.show.videos);
+}
+function toggleKind(kind) {
+  const other = kind === 'photos' ? 'videos' : 'photos';
+  if (state.show[kind] && !state.show[other]) return; // keep at least one on
+  state.show[kind] = !state.show[kind];
+  savePrefs();
   closeViewer();
-  $('tabPhotos').classList.toggle('active', kind === 'photos');
-  $('tabVideos').classList.toggle('active', kind === 'videos');
-  buildTypesPopover(); // type list is per-mode
+  updateTabs();
+  buildTypesPopover();
   loadList({ reset: true });
 }
 
@@ -1071,11 +1148,13 @@ async function openPath(filePath) {
     savePrefs();
   }
 
-  // Switch to the matching mode (photos/videos) and folder.
-  state.kind = kind;
+  // Make sure this file's kind is listed, but keep the other tab's state alone.
+  if (!state.show[kind]) {
+    state.show[kind] = true;
+    savePrefs();
+  }
   closeViewer();
-  $('tabPhotos').classList.toggle('active', kind === 'photos');
-  $('tabVideos').classList.toggle('active', kind === 'videos');
+  updateTabs();
   buildTypesPopover();
 
   state.folder = dir;
@@ -1098,21 +1177,27 @@ const typesBtn = $('typesBtn');
 const typesPopover = $('typesPopover');
 
 function buildTypesPopover() {
-  const set = TYPE_SETS[state.kind];
-  const enabled = state.types[state.kind];
-  const row = (ext, extra) =>
+  const kinds = ['photos', 'videos'].filter((k) => state.show[k]);
+  const row = (ext, extra, enabled) =>
     `<label class="chk"><input type="checkbox" data-ext="${ext}"${enabled.has(ext) ? ' checked' : ''}> .${ext}${
       extra ? ' <span class="muted">extra</span>' : ''
     }</label>`;
-  typesPopover.innerHTML =
-    '<div class="pop-title">Default</div>' +
-    set.default.map((e) => row(e, false)).join('') +
-    '<div class="pop-title">Other types</div>' +
-    set.extra.map((e) => row(e, true)).join('');
+  const titles = { photos: 'Photos', videos: 'Videos' };
+  let html = '';
+  for (const k of kinds) {
+    const set = TYPE_SETS[k];
+    const enabled = state.types[k];
+    html += `<div class="pop-title">${titles[k]}</div>`;
+    html += set.default.map((e) => row(e, false, enabled)).join('');
+    html += set.extra.map((e) => row(e, true, enabled)).join('');
+  }
+  typesPopover.innerHTML = html;
   typesPopover.querySelectorAll('input[data-ext]').forEach((cb) => {
     cb.addEventListener('change', () => {
-      if (cb.checked) enabled.add(cb.dataset.ext);
-      else enabled.delete(cb.dataset.ext);
+      const ext = cb.dataset.ext;
+      const enabled = state.types[kindForExt(ext)];
+      if (cb.checked) enabled.add(ext);
+      else enabled.delete(ext);
       savePrefs();
       loadList();
     });
@@ -1121,8 +1206,8 @@ function buildTypesPopover() {
 
 // ---------- Events ----------
 $('pickBtn').addEventListener('click', pickFolder);
-$('tabPhotos').addEventListener('click', () => setKind('photos'));
-$('tabVideos').addEventListener('click', () => setKind('videos'));
+$('tabPhotos').addEventListener('click', () => toggleKind('photos'));
+$('tabVideos').addEventListener('click', () => toggleKind('videos'));
 
 // Sort field / direction
 $('sortBy').addEventListener('change', (e) => {
@@ -1342,13 +1427,17 @@ function onKey(e) {
       openRename();
       break;
     case 'g':
-    case 'G':
-      if (state.kind === 'photos') openWithApp('gimp');
+    case 'G': {
+      const it = cursorItem();
+      if (it && isPhoto(it)) openWithApp('gimp');
       break;
+    }
     case 's':
-    case 'S':
-      if (state.kind === 'videos') openWithApp('shotcut');
+    case 'S': {
+      const it = cursorItem();
+      if (it && isVideo(it)) openWithApp('shotcut');
       break;
+    }
     case 'm':
     case 'M':
       transferTo('move');
@@ -1388,6 +1477,7 @@ $('sortBy').value = state.sortBy;
 $('sortDir').textContent = state.sortDir === 'asc' ? '↑' : '↓';
 $('recursive').checked = state.recursive;
 $('maximize').checked = state.maximize;
+updateTabs();
 buildTypesPopover();
 
 // Open a file handed over by the OS "Open with" — at launch (pulled once) and

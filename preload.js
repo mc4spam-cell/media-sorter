@@ -19,7 +19,7 @@ contextBridge.exposeInMainWorld('api', {
   undo: () => ipcRenderer.invoke('undo:pop'),
   peekUndo: () => ipcRenderer.invoke('undo:peek'),
   rename: (oldPath, newName) => ipcRenderer.invoke('file:rename', oldPath, newName),
-  renameBatch: (paths, prefix) => ipcRenderer.invoke('file:renameBatch', paths, prefix),
+  renameBatch: (paths, ops) => ipcRenderer.invoke('file:renameBatch', paths, ops),
   rotate: (paths, dir) => ipcRenderer.invoke('file:rotate', paths, dir),
   // Move / copy into a folder (mode 'move' | 'copy'), with pushed progress.
   transfer: (paths, destDir, mode) => ipcRenderer.invoke('file:transfer', paths, destDir, mode),

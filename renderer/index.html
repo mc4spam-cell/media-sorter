@@ -12,9 +12,9 @@
   <body>
     <header id="topbar">
       <button id="pickBtn">📁 Open folder…</button>
-      <div class="tabs">
+      <div class="tabs" title="Click a tab to toggle that type on or off">
         <button id="tabPhotos" class="tab active">Photos</button>
-        <button id="tabVideos" class="tab">Videos</button>
+        <button id="tabVideos" class="tab active">Videos</button>
       </div>
 
       <div class="controls">
@@ -64,11 +64,24 @@
       </div>
     </div>
 
-    <!-- Batch rename: add a prefix to every selected file -->
+    <!-- Batch rename: prefix, suffix, and/or find-replace on every selected file -->
     <div id="prefixModal" class="modal hidden">
       <div class="modal-box">
-        <div id="prefixTitle" class="modal-title">Add a prefix</div>
-        <input id="prefixInput" type="text" spellcheck="false" placeholder="e.g. 2024_" />
+        <div id="prefixTitle" class="modal-title">Batch rename</div>
+        <div class="rename-row">
+          <label for="prefixInput">Prefix</label>
+          <input id="prefixInput" type="text" spellcheck="false" placeholder="e.g. 2026_" />
+        </div>
+        <div class="rename-row">
+          <label for="suffixInput">Suffix</label>
+          <input id="suffixInput" type="text" spellcheck="false" placeholder="before the extension" />
+        </div>
+        <div class="rename-row rename-replace">
+          <label for="findInput">Replace</label>
+          <input id="findInput" type="text" spellcheck="false" placeholder="find" />
+          <span class="rename-arrow">→</span>
+          <input id="replaceInput" type="text" spellcheck="false" placeholder="with" />
+        </div>
         <ul id="prefixPreview" class="prefix-preview"></ul>
         <div class="modal-actions">
           <button id="prefixCancel">Cancel</button>

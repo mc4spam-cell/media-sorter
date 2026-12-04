@@ -12,6 +12,8 @@ const {
   hasRoomFor,
   copyWithProgress,
   moveFile,
+  sanitizeNamePart,
+  applyBatchRename,
 } = require('./lib/fileops');
 const { createUndoStack, STAGING_DIR } = require('./lib/undo');
 const { rotateFile } = require('./lib/rotate');
@@ -553,21 +555,28 @@ ipcMain.handle('file:rotate', async (_e, paths, dir) => {
   return { rotated, errors };
 });
 
-// ---------- IPC: batch rename (prefix) ----------
-// Renames each file to <prefix><name> in its own folder, one at a time so a
-// collision created by an earlier file of the batch is seen by the next (" (n)"
-// suffix). The whole batch is ONE undo entry. Returns { renamed: [{from, to}],
-// errors }.
-ipcMain.handle('file:renameBatch', async (_e, paths, prefix) => {
-  if (typeof prefix !== 'string' || !prefix.trim()) throw new Error('Empty prefix');
-  // A prefix is part of a name: no path separators.
-  const safe = prefix.replace(/[/\\]/g, '_');
+// ---------- IPC: batch rename ----------
+// Prefix, suffix, and/or plain-string find-replace, applied one file at a time
+// so collisions an earlier rename created are seen by the next (" (n)" suffix).
+// The whole batch is ONE undo entry. Returns { renamed: [{from, to}], errors }.
+ipcMain.handle('file:renameBatch', async (_e, paths, ops) => {
+  // Older callers passed a bare prefix string.
+  if (typeof ops === 'string') ops = { prefix: ops };
+  ops = ops && typeof ops === 'object' ? ops : {};
+  const hasAny = (ops.prefix && ops.prefix.length) ||
+                 (ops.suffix && ops.suffix.length) ||
+                 (ops.find && ops.find.length);
+  if (!hasAny) throw new Error('Empty rename');
+
   const renamed = [];
   const errors = [];
   for (const p of [].concat(paths)) {
     try {
       await assertRegularFile(p);
-      const to = uniqueTarget(path.dirname(p), safe + path.basename(p));
+      const oldName = path.basename(p);
+      const newName = applyBatchRename(oldName, ops);
+      if (newName === oldName) continue; // find matched nothing, nothing else to do
+      const to = uniqueTarget(path.dirname(p), newName);
       await fsp.rename(p, to);
       renamed.push({ from: p, to });
     } catch (e) {
@@ -575,8 +584,12 @@ ipcMain.handle('file:renameBatch', async (_e, paths, prefix) => {
     }
   }
   if (renamed.length) {
+    const parts = [];
+    if (ops.prefix) parts.push(`prefix "${sanitizeNamePart(ops.prefix)}"`);
+    if (ops.suffix) parts.push(`suffix "${sanitizeNamePart(ops.suffix)}"`);
+    if (ops.find) parts.push(`"${ops.find}" → "${ops.replace || ''}"`);
     await undoStack.record(
-      `Prefix "${safe}" on ${renamed.length} file${renamed.length > 1 ? 's' : ''}`,
+      `Rename (${parts.join(', ')}) on ${renamed.length} file${renamed.length > 1 ? 's' : ''}`,
       renamed.map(({ from, to }) => ({ type: 'rename', from, to }))
     );
   }
@@ -680,14 +693,18 @@ ipcMain.handle('file:openWith', async (_e, filePath, appKey) => {
 });
 
 // ---------- IPC: extract video frames (stop-motion) ----------
-const FRAME_INTERVAL_SEC = 60; // one frame per 60s of video
+const FRAME_INTERVAL_SEC = 60; // ~1 frame per 60s of video (adjusted by MIN/MAX)
+const MIN_FRAMES = 4;  // floor so every clip stop-motions (short ones loop faster)
 const MAX_FRAMES = 20; // cap so very long videos stay reasonable
 const FFMPEG_TIMEOUT_MS = 20000; // a single seek+decode should be quick
+// Bumped when the stamps algorithm changes, to retire caches that would otherwise
+// keep serving the previous (e.g. single-frame) output of the same video.
+const CACHE_VERSION = 'v2';
 
 function cacheDirFor(filePath, mtimeMs) {
   const hash = crypto
     .createHash('sha1')
-    .update(`${filePath}:${mtimeMs}`)
+    .update(`${CACHE_VERSION}:${filePath}:${mtimeMs}`)
     .digest('hex')
     .slice(0, 16);
   return path.join(app.getPath('userData'), 'frames', hash);
@@ -806,21 +823,19 @@ ipcMain.handle('video:frames', async (_e, filePath, mtimeMs) => {
 
   const dur = await probeDuration(filePath);
 
-  // Build the list of timestamps to sample. We take at most MAX_FRAMES frames
-  // and spread them across the WHOLE video: keep the 1-frame-per-minute cadence
-  // for short/medium clips, but widen the step for long videos (interval =
-  // dur / MAX_FRAMES) so the stop-motion covers the full duration instead of
-  // stopping ~MAX_FRAMES minutes in.
+  // Always sample between MIN_FRAMES and MAX_FRAMES frames, spread over the
+  // WHOLE duration. The renderer loops at a fixed 1s/frame, so a short clip
+  // simply loops faster — no video is left with a single frozen thumbnail.
   let stamps;
-  if (dur && dur > FRAME_INTERVAL_SEC) {
-    const interval = Math.max(FRAME_INTERVAL_SEC, dur / MAX_FRAMES);
+  if (dur && dur > 0) {
+    const target = Math.min(MAX_FRAMES, Math.max(MIN_FRAMES, Math.round(dur / FRAME_INTERVAL_SEC)));
+    const step = dur / target;
     stamps = [];
-    for (let t = 0; t < dur && stamps.length < MAX_FRAMES; t += interval) {
-      stamps.push(t);
-    }
+    // Sample near the center of each chunk to skip black opening frames.
+    for (let i = 0; i < target; i++) stamps.push(i * step + step / 2);
   } else {
-    // Short or unknown-duration video: a single representative frame near the start.
-    stamps = [dur ? Math.min(1, dur / 2) : 1];
+    // Unknown-duration video: one frame near the start (fallback handles the rest).
+    stamps = [1];
   }
 
   // Fast keyframe seek (-ss before -i) so we decode ~1 frame per stamp,

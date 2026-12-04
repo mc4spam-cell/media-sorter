@@ -299,8 +299,7 @@ body {
   font-size: 15px;
   margin-bottom: 12px;
 }
-#renameInput,
-#prefixInput {
+#renameInput {
   width: 100%;
   background: #000;
   border: 1px solid #444;
@@ -308,6 +307,31 @@ body {
   padding: 10px;
   border-radius: 8px;
   font-size: 14px;
+}
+/* Batch rename modal: one labeled input per row (prefix / suffix / find-replace). */
+.rename-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.rename-row label {
+  color: var(--muted);
+  font-size: 13px;
+  min-width: 60px;
+}
+.rename-row input {
+  flex: 1;
+  background: #000;
+  border: 1px solid #444;
+  color: var(--text);
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 14px;
+  min-width: 0;
+}
+.rename-arrow {
+  color: var(--muted);
 }
 .modal-actions {
   display: flex;

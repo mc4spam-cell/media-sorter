@@ -4,6 +4,26 @@ All notable changes to **Media Sorter** are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/) and the
 [Keep a Changelog](https://keepachangelog.com/) format.
 
+## [1.3.2] — 2026-12-04
+
+### Added
+- **Mix photos and videos in the same grid.** The Photos and Videos tabs are
+  now independent toggles — both on by default. Click either tab to turn that
+  type off; the UI keeps at least one of the two on. The grid shows every file
+  whose kind is enabled, and each thumbnail, the `R` / `G` / `S` shortcuts and
+  the fullscreen viewer / OS player behave by the clicked file's own kind.
+- **Batch rename: suffix and find-replace.** The `R` dialog on a multi-file
+  selection now accepts an optional prefix, an optional suffix (inserted before
+  the extension), and an optional plain-string find → with replacement, applied
+  to the base name. The three run as one undoable batch.
+
+### Fixed
+- **Short videos no longer freeze on a single frame.** The thumbnail extraction
+  now samples between four and twenty frames across the whole duration, varying
+  the step rather than the count. The frame cache is refreshed on first open
+  after this upgrade so videos cached under the old one-frame policy pick up
+  the new stop-motion right away.
+
 ## [1.3.1] — 2026-10-20
 
 ### Fixed
